@@ -243,53 +243,125 @@ struct BvhIntersect
         // Precompute inverse direction and neg.
         float3 invd      = rcp(dir);
         float3 oxinvd    = -origin * invd;
-        using StackEntry = std::pair<uint32_t, bool>;
+        using StackEntry                            = std::pair<uint32_t, bool>;
+        constexpr size_t        kFixedStackCapacity = 64u;
+        StackEntry              fixed_stack[kFixedStackCapacity];
+        size_t                  fixed_size = 0u;
+        std::vector<StackEntry> overflow_stack;
         // Push root node on the stack, bool indicates is triangle
-        std::stack<StackEntry> traversal_stack;
-        traversal_stack.push({bvh_.Root(), false});
+        fixed_stack[fixed_size++] = {bvh_.Root(), false};
 
         float t = r.max_t;
 
         // Traverse.
-        while (!traversal_stack.empty())
+        while (fixed_size > 0u || !overflow_stack.empty())
         {
             // Pop next node index from the stack.
-            auto node_index = traversal_stack.top();
-            traversal_stack.pop();
+            StackEntry node_index;
+            if (!overflow_stack.empty())
+            {
+                node_index = overflow_stack.back();
+                overflow_stack.pop_back();
+            } else
+            {
+                node_index = fixed_stack[--fixed_size];
+            }
 
             // Check if it is internal or leaf.
             if (!node_index.second)
             {
-                const BvhNode<FACTOR>& node = nodes[node_index.first];
+                const BvhNode<FACTOR>& node        = nodes[node_index.first];
+                const uint32_t         child_count = node.children_count <= FACTOR ? node.children_count : FACTOR;
                 // Internal node adds 1 node test == children_count bbox tests
                 stats_.num_internal_node_tests += 1;
                 stats_.num_aabb_tests += node.children_count;
 
-                struct SortedEntry
+                // Preserve upstream LIFO pop order (min-distance pushed first so max-distance pops first).
+                StackEntry push_entries[FACTOR > 0u ? FACTOR : 1u];
+                uint32_t   push_count = 0u;
+                if constexpr (FACTOR == 2u)
                 {
-                    float      dist;
-                    StackEntry entry;
-                    bool       operator<(SortedEntry const& rhs) const { return dist < rhs.dist; }
-                    bool       operator>(SortedEntry const& rhs) const { return dist > rhs.dist; }
-                };
-                // dirty solution for generic purposes
-                std::priority_queue<SortedEntry, std::vector<SortedEntry>, std::greater<SortedEntry>> tested;
-
-                // test each bbox
-                for (uint32_t i = 0; i < node.children_count; i++)
-                {
-                    const Aabb& aabb = node.children_aabb[i];
-                    float2      dist = aabb.Intersect(invd, oxinvd, r.min_t, t);
-                    if (dist.x <= dist.y)
+                    if (child_count == 2u)
                     {
-                        tested.push({dist.x, StackEntry{node.children_addr[i], node.children_is_prim[i]}});
+                        float2 dist0 = node.children_aabb[0].Intersect(invd, oxinvd, r.min_t, t);
+                        float2 dist1 = node.children_aabb[1].Intersect(invd, oxinvd, r.min_t, t);
+                        bool   hit0  = dist0.x <= dist0.y;
+                        bool   hit1  = dist1.x <= dist1.y;
+                        if (hit0 && hit1)
+                        {
+                            if (dist0.x <= dist1.x)
+                            {
+                                push_entries[0] = StackEntry{node.children_addr[0], node.children_is_prim[0]};
+                                push_entries[1] = StackEntry{node.children_addr[1], node.children_is_prim[1]};
+                            } else
+                            {
+                                push_entries[0] = StackEntry{node.children_addr[1], node.children_is_prim[1]};
+                                push_entries[1] = StackEntry{node.children_addr[0], node.children_is_prim[0]};
+                            }
+                            push_count = 2u;
+                        } else if (hit0)
+                        {
+                            push_entries[0] = StackEntry{node.children_addr[0], node.children_is_prim[0]};
+                            push_count      = 1u;
+                        } else if (hit1)
+                        {
+                            push_entries[0] = StackEntry{node.children_addr[1], node.children_is_prim[1]};
+                            push_count      = 1u;
+                        }
+                    } else if (child_count == 1u)
+                    {
+                        float2 dist = node.children_aabb[0].Intersect(invd, oxinvd, r.min_t, t);
+                        if (dist.x <= dist.y)
+                        {
+                            push_entries[0] = StackEntry{node.children_addr[0], node.children_is_prim[0]};
+                            push_count      = 1u;
+                        }
+                    }
+                } else
+                {
+                    struct SortedEntry
+                    {
+                        float      dist;
+                        StackEntry entry;
+                    };
+                    SortedEntry tested[FACTOR > 0u ? FACTOR : 1u];
+
+                    // Test each bbox and insert sorted ascending by entry distance.
+                    for (uint32_t i = 0; i < child_count; i++)
+                    {
+                        const Aabb& aabb = node.children_aabb[i];
+                        float2      dist = aabb.Intersect(invd, oxinvd, r.min_t, t);
+                        if (dist.x <= dist.y)
+                        {
+                            SortedEntry cur{dist.x, StackEntry{node.children_addr[i], node.children_is_prim[i]}};
+                            uint32_t    j = push_count++;
+                            while (j > 0u && tested[j - 1u].dist > cur.dist)
+                            {
+                                tested[j] = tested[j - 1u];
+                                --j;
+                            }
+                            tested[j] = cur;
+                        }
+                    }
+                    for (uint32_t i = 0; i < push_count; ++i)
+                    {
+                        push_entries[i] = tested[i].entry;
                     }
                 }
-                // push tested children to stack in order of their distances
-                while (!tested.empty())
+
+                // Push tested children to stack, spilling to dynamic vector when exceeding fixed capacity.
+                if (overflow_stack.empty() && push_count <= kFixedStackCapacity - fixed_size)
                 {
-                    traversal_stack.push(tested.top().entry);
-                    tested.pop();
+                    for (uint32_t i = 0; i < push_count; ++i)
+                    {
+                        fixed_stack[fixed_size++] = push_entries[i];
+                    }
+                } else
+                {
+                    for (uint32_t i = 0; i < push_count; ++i)
+                    {
+                        overflow_stack.push_back(push_entries[i]);
+                    }
                 }
             } else
             {
